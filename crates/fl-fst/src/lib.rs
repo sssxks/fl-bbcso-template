@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod brso;
+pub mod flp;
 pub mod midi_and_vfx;
 pub mod patcher;
 pub mod surface;
