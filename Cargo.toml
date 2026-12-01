@@ -4,6 +4,7 @@ members = [
     "crates/neg-delay-vst3",
     "crates/bbcso-host",
     "crates/fl-fst",
+    "crates/orch-gen",
 ]
 
 [workspace.package]

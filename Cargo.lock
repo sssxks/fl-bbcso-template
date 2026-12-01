@@ -28,6 +28,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "orch-gen"
+version = "0.1.0"
+dependencies = [
+ "bbcso-host",
+ "fl-fst",
+ "neg-delay-vst3",
+]
+
+[[package]]
 name = "vst3"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
