@@ -54,7 +54,7 @@ const CORE_PARAMETERS_XML: &str = concat!(
     r#"<PARAM id="g_gain" value="1.0" cc="7" ccFrom="0.0" ccTo="1.0" ccSkew="1.0" ccFlip="0"/>"#,
     r#"<PARAM id="g_pan" value="0.5" cc="10" ccFrom="0.0" ccTo="1.0" ccSkew="1.0" ccFlip="0"/>"#,
     r#"<PARAM id="g_tune" value="0.0" cc="-1" ccFrom="0.0" ccTo="1.0" ccSkew="1.0" ccFlip="0"/>"#,
-    r#"<PARAM id="i_reverb" value="0.2" cc="19" ccFrom="0.0" ccTo="1.0" ccSkew="1.0" ccFlip="0"/>"#,
+    r#"<PARAM id="i_reverb" value="0.0" cc="19" ccFrom="0.0" ccTo="1.0" ccSkew="1.0" ccFlip="0"/>"#,
     r#"<PARAM id="i_tight" value="0.0" cc="18" ccFrom="0.0" ccTo="1.0" ccSkew="1.0" ccFlip="0"/>"#,
     r#"<PARAM id="i_release" value="0.5" cc="17" ccFrom="0.0" ccTo="1.0" ccSkew="1.0" ccFlip="0"/>"#,
     r#"<PARAM id="i_expression" value="1.0" cc="11" ccFrom="0.0" ccTo="1.0" ccSkew="1.0" ccFlip="0"/>"#,
@@ -222,7 +222,7 @@ impl JuceVst3State {
                 r#"<SETTING id="r_layerTranspose" value="0"/>"#,
                 r#"<SETTING id="i_expression" value="1.0"/>"#,
                 r#"<SETTING id="i_dynamics" value="1.0"/>"#,
-                r#"<SETTING id="i_reverb" value="0.2"/>"#,
+                r#"<SETTING id="i_reverb" value="0.0"/>"#,
                 r#"<SETTING id="i_release" value="0.5"/>"#,
                 r#"<SETTING id="i_tight" value="0.0"/>"#,
                 r#"<SETTING id="i_vibrato" value="1.0"/>"#,
@@ -246,6 +246,33 @@ impl JuceVst3State {
             params = CORE_PARAMETERS_XML,
         );
 
+        Self {
+            prefix_172: default_sant_prefix_172(),
+            xml,
+            trailer: JUCE_PRIVATE_TRAILER.to_vec(),
+        }
+    }
+
+    /// Synthesizes a silent barrier state (`g_gain = 0.0`, zero `<ARTIC>` slots) used between batch
+    /// measurements to guarantee the previous `.zmulti` patch has been completely unloaded on
+    /// Spitfire's asynchronous background loader thread before probing the next patch.
+    pub fn new_bbcso_empty_barrier() -> Self {
+        let muted_params = CORE_PARAMETERS_XML.replace(
+            r#"<PARAM id="g_gain" value="1.0""#,
+            r#"<PARAM id="g_gain" value="0.0""#,
+        );
+        let xml = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?> "#,
+                r#"<SPITFIREAUDIO_AUNTIE>"#,
+                r#"<META family="Strings" name="Core - Unload Barrier" productMode="5" version="1.5.0" modified="1"/>"#,
+                r#"<UI uisize="1.0" uicollapsed="0"/>"#,
+                r#"<ARTICS><SETTING id="p_midiChannel" value="0"/></ARTICS>"#,
+                r#"{params}"#,
+                r#"</SPITFIREAUDIO_AUNTIE>"#,
+            ),
+            params = muted_params,
+        );
         Self {
             prefix_172: default_sant_prefix_172(),
             xml,

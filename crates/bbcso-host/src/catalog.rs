@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::analyzer::{
     AttackMetrics, LegatoMetrics, analyze_attack, analyze_legato_transition, midi_note_to_hz,
 };
-use crate::com_host::{HostError, ScheduledNote, Vst3HostInstance};
+use crate::com_host::{HostError, ScheduledNote, Vst3HostInstance, pump_win32_messages};
 use crate::state_xml::{JuceVst3State, zmulti_path_to_artic_name};
 
 /// Orchestral section family in BBCSO Core.
@@ -474,16 +474,87 @@ fn discover_instrument_patches(patches_v15_dir: &Path, spec: InstrumentSpec) -> 
     found
 }
 
+/// Drains any residual hall/reverb tail naturally (without `setActive(0)` which can interrupt
+/// Spitfire's background sample loader) until two consecutive 200ms blocks fall below `1e-5` (`-100 dBFS`).
+fn drain_until_silent(bbc: &Vst3HostInstance) -> Result<(), HostError> {
+    pump_win32_messages();
+    let mut quiet_streak = 0u32;
+    for _ in 0..120 {
+        let tail = bbc.render_offline(9600, &[], None)?;
+        let max_abs = tail.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        if max_abs < 1e-5 {
+            quiet_streak += 1;
+            if quiet_streak >= 2 {
+                break;
+            }
+        } else {
+            quiet_streak = 0;
+        }
+    }
+    Ok(())
+}
+
 /// Waits adaptively for BBCSO's background sample loader to finish preloading the current patch,
-/// returning the active MIDI pitch that triggers audio (scanning fallback keys for unpitched drums/gliss).
+/// returning the active MIDI pitch that triggers genuine sample audio (`peak > 1.5e-4` from a `< 1e-5` floor).
 fn wait_preload_and_find_pitch(
     bbc: &Vst3HostInstance,
-    preferred_pitch: i16,
+    spec: InstrumentSpec,
+    title: &str,
 ) -> Result<i16, HostError> {
-    let candidates = [preferred_pitch, 48, 36, 60, 72, 41, 52, 84];
-    for attempt in 0..24 {
-        thread::sleep(Duration::from_millis(if attempt < 4 { 25 } else { 45 }));
-        let pitch = candidates[attempt % candidates.len()];
+    let preferred_pitch = spec.test_pitch;
+    // Allow Spitfire's single async `setState` job to unload the previous `.zmulti` cleanly
+    thread::sleep(Duration::from_millis(150));
+    pump_win32_messages();
+    drain_until_silent(bbc)?;
+
+    let harmonic_keys: [i16; 5] = [
+        preferred_pitch,
+        (preferred_pitch + 12).min(96),
+        84,
+        72,
+        60,
+    ];
+    let general_fallbacks: [i16; 6] = [
+        preferred_pitch,
+        (preferred_pitch + 12).min(96),
+        (preferred_pitch - 12).max(24),
+        60,
+        48,
+        72,
+    ];
+
+    let is_untuned = spec.name == "Untuned Percussion" || title == "Short Gliss";
+    let is_harmonics = title.contains("Harmonics");
+
+    for attempt in 0..90usize {
+        thread::sleep(Duration::from_millis(if is_untuned && attempt >= 4 {
+            10
+        } else if attempt < 4 {
+            35
+        } else {
+            45
+        }));
+        pump_win32_messages();
+
+        let pitch = if is_untuned {
+            if attempt < 4 {
+                preferred_pitch
+            } else {
+                // Scan full chromatic range 24..=95 (including black keys used by `Toys`!)
+                24 + (((attempt - 4) as i16) % 72)
+            }
+        } else if is_harmonics {
+            if attempt < 4 {
+                preferred_pitch
+            } else {
+                harmonic_keys[(attempt - 4) % harmonic_keys.len()]
+            }
+        } else if attempt < 45 {
+            preferred_pitch
+        } else {
+            general_fallbacks[(attempt - 45) % general_fallbacks.len()]
+        };
+
         let probe_notes = [
             ScheduledNote {
                 frame: 0,
@@ -491,24 +562,25 @@ fn wait_preload_and_find_pitch(
                 channel: 0,
                 pitch,
                 velocity: 0.85,
-                note_id: 900,
+                note_id: 900 + attempt as i32,
             },
             ScheduledNote {
-                frame: 2400,
+                frame: 12_000,
                 is_on: false,
                 channel: 0,
                 pitch,
                 velocity: 0.0,
-                note_id: 900,
+                note_id: 900 + attempt as i32,
             },
         ];
-        let audio = bbc.render_offline(4800, &probe_notes, None)?;
+        let audio = bbc.render_offline(19_200, &probe_notes, None)?;
         let max_abs = audio.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
-        if max_abs > 2e-4 {
-            // Drain release tail cleanly before real measurement!
-            let _ = bbc.render_offline(36_000, &[], None)?;
-            // Prefer `preferred_pitch` if a fallback triggered merely because preload finished mid-loop
-            if pitch != preferred_pitch {
+        if max_abs > 1.5e-4 {
+            // Brief settle so all round-robin / release layers complete streaming into RAM
+            thread::sleep(Duration::from_millis(25));
+            pump_win32_messages();
+            drain_until_silent(bbc)?;
+            if pitch != preferred_pitch && !is_untuned {
                 let recheck = [
                     ScheduledNote {
                         frame: 0,
@@ -516,27 +588,28 @@ fn wait_preload_and_find_pitch(
                         channel: 0,
                         pitch: preferred_pitch,
                         velocity: 0.85,
-                        note_id: 901,
+                        note_id: 999,
                     },
                     ScheduledNote {
-                        frame: 2400,
+                        frame: 12_000,
                         is_on: false,
                         channel: 0,
                         pitch: preferred_pitch,
                         velocity: 0.0,
-                        note_id: 901,
+                        note_id: 999,
                     },
                 ];
-                let audio2 = bbc.render_offline(4800, &recheck, None)?;
+                let audio2 = bbc.render_offline(19_200, &recheck, None)?;
                 let max2 = audio2.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
-                let _ = bbc.render_offline(36_000, &[], None)?;
-                if max2 > 2e-4 {
+                drain_until_silent(bbc)?;
+                if max2 > 1.5e-4 {
                     return Ok(preferred_pitch);
                 }
             }
             return Ok(pitch);
         }
     }
+    drain_until_silent(bbc)?;
     Ok(preferred_pitch)
 }
 
@@ -546,6 +619,16 @@ pub fn measure_full_core_catalog(
     vst3_dll: &Path,
     patches_v15_dir: &Path,
 ) -> Result<([u8; 16], Vec<MeasuredInstrument>), HostError> {
+    measure_filtered_core_catalog(vst3_dll, patches_v15_dir, None)
+}
+
+/// Measures either the entire BBCSO Core catalog (`artic_filter = None`) or a specific articulation
+/// subset (e.g. `Some("Short Spiccato")` for rapid FL Studio CLI smoke tests).
+pub fn measure_filtered_core_catalog(
+    vst3_dll: &Path,
+    patches_v15_dir: &Path,
+    artic_filter: Option<&str>,
+) -> Result<([u8; 16], Vec<MeasuredInstrument>), HostError> {
     let sr = 48_000.0;
     let bbc = Vst3HostInstance::load(vst3_dll, sr, 512)?;
     let bbc_cid = bbc.processor_cid();
@@ -553,60 +636,80 @@ pub fn measure_full_core_catalog(
     let mut results = Vec::with_capacity(CORE_INSTRUMENTS.len());
 
     for spec in CORE_INSTRUMENTS {
+        if artic_filter.is_some() && spec.section != Section::Strings {
+            continue;
+        }
         let patches = discover_instrument_patches(patches_v15_dir, spec);
         let mut measured_artics = Vec::with_capacity(patches.len());
 
         for (title, zmulti_path) in patches {
+            if let Some(target_title) = artic_filter
+                && title != target_title
+            {
+                continue;
+            }
             let Some(a_name) = zmulti_path_to_artic_name(&zmulti_path) else {
                 continue;
             };
             let is_legato = title.starts_with("Legato");
-            let is_short = title.starts_with("Short")
+            let is_short = (title.starts_with("Short")
                 || title == "Multitongue"
                 || title.contains("Hits")
                 || (spec.section == Section::Percussion
                     && !title.starts_with("Long")
-                    && title != "Short Gliss");
+                    && title != "Short Gliss"))
+                && title != "Short Hits Bowed";
 
+            drain_until_silent(&bbc)?;
             let state_obj = JuceVst3State::new_bbcso_single_articulation(
                 spec.section.xml_family(),
                 spec.name,
                 &a_name,
-                0, // Omni (`Any`) so Patcher `VFX Color Mapper` voice outputs route seamlessly!
+                0, // Omni (`Any`) so offline host & VFX Color Mapper voice outputs route seamlessly!
             );
             let comp_bytes = state_obj.to_bytes();
-            bbc.set_component_state(&comp_bytes)?;
-
-            let active_pitch = wait_preload_and_find_pitch(&bbc, spec.test_pitch)?;
 
             let gate_frames = if is_short { 9600 } else { 26_400 };
             let render_frames = if is_short { 24_000 } else { 36_000 };
-            let notes = [
-                ScheduledNote {
-                    frame: 0,
-                    is_on: true,
-                    channel: 0,
-                    pitch: active_pitch,
-                    velocity: 0.80,
-                    note_id: 1,
-                },
-                ScheduledNote {
-                    frame: gate_frames,
-                    is_on: false,
-                    channel: 0,
-                    pitch: active_pitch,
-                    velocity: 0.0,
-                    note_id: 1,
-                },
-            ];
-            let mono = bbc.render_offline(render_frames, &notes, None)?;
-            let attack = analyze_attack(&mono, sr, is_short);
-
-            // Flush release tail
-            let _ = bbc.render_offline(32_000, &[], None)?;
+            let mut active_pitch = spec.test_pitch;
+            let mut attack = AttackMetrics::default();
+            for retry in 0..5usize {
+                if retry > 0 {
+                    thread::sleep(Duration::from_millis(250));
+                    pump_win32_messages();
+                    drain_until_silent(&bbc)?;
+                }
+                bbc.set_component_state(&comp_bytes)?;
+                active_pitch = wait_preload_and_find_pitch(&bbc, spec, &title)?;
+                let notes = [
+                    ScheduledNote {
+                        frame: 0,
+                        is_on: true,
+                        channel: 0,
+                        pitch: active_pitch,
+                        velocity: 0.80,
+                        note_id: 1 + (retry as i32) * 10,
+                    },
+                    ScheduledNote {
+                        frame: gate_frames,
+                        is_on: false,
+                        channel: 0,
+                        pitch: active_pitch,
+                        velocity: 0.0,
+                        note_id: 1 + (retry as i32) * 10,
+                    },
+                ];
+                let mono = bbc.render_offline(render_frames, &notes, None)?;
+                attack = analyze_attack(&mono, sr, is_short);
+                drain_until_silent(&bbc)?;
+                if attack.peak_abs >= 1e-4 && attack.recommended_delay_ms > 0.0 {
+                    break;
+                }
+            }
 
             let legato = if is_legato {
                 let trig2 = 43_200usize; // 0.90s into Note 1
+                let note2_pitch = active_pitch + 3; // Minor 3rd slur (+3 semitones)
                 let leg_notes = [
                     ScheduledNote {
                         frame: 0,
@@ -620,7 +723,7 @@ pub fn measure_full_core_catalog(
                         frame: trig2,
                         is_on: true,
                         channel: 0,
-                        pitch: active_pitch + 2,
+                        pitch: note2_pitch,
                         velocity: 0.78,
                         note_id: 11,
                     },
@@ -636,7 +739,7 @@ pub fn measure_full_core_catalog(
                         frame: trig2 + 28_800,
                         is_on: false,
                         channel: 0,
-                        pitch: active_pitch + 2,
+                        pitch: note2_pitch,
                         velocity: 0.0,
                         note_id: 11,
                     },
@@ -647,9 +750,9 @@ pub fn measure_full_core_catalog(
                     sr,
                     trig2,
                     midi_note_to_hz(active_pitch as u8),
-                    midi_note_to_hz((active_pitch + 2) as u8),
+                    midi_note_to_hz(note2_pitch as u8),
                 );
-                let _ = bbc.render_offline(32_000, &[], None)?;
+                drain_until_silent(&bbc)?;
                 Some(m)
             } else {
                 None

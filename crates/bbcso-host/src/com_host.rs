@@ -31,6 +31,51 @@ unsafe extern "system" {
     fn CoInitializeEx(pvReserved: *mut c_void, dwCoInit: u32) -> i32;
 }
 
+#[repr(C)]
+struct Win32Msg {
+    hwnd: *mut c_void,
+    message: u32,
+    w_param: usize,
+    l_param: isize,
+    time: u32,
+    pt_x: i32,
+    pt_y: i32,
+    l_private: u32,
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn PeekMessageW(
+        lpMsg: *mut Win32Msg,
+        hWnd: *mut c_void,
+        wMsgFilterMin: u32,
+        wMsgFilterMax: u32,
+        wRemoveMsg: u32,
+    ) -> i32;
+    fn TranslateMessage(lpMsg: *const Win32Msg) -> i32;
+    fn DispatchMessageW(lpMsg: *const Win32Msg) -> isize;
+}
+
+/// Pumps pending Win32 thread messages so JUCE `MessageManager` / `AsyncUpdater` callbacks fire promptly.
+pub fn pump_win32_messages() {
+    // SAFETY:
+    // Required by `PeekMessageW` / `TranslateMessage` / `DispatchMessageW`:
+    // - `msg` is a valid aligned `MSG` buffer on the current STA thread.
+    // Maintained by:
+    // - Zero-initialized `Win32Msg` matching Win64 `MSG` layout; `PM_REMOVE = 1`.
+    // Trusted callees: Win32 user32 message queue routines.
+    unsafe {
+        let mut msg: Win32Msg = std::mem::zeroed();
+        for _ in 0..64 {
+            if PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, 1) == 0 {
+                break;
+            }
+            let _ = TranslateMessage(&msg);
+            let _ = DispatchMessageW(&msg);
+        }
+    }
+}
+
 /// Errors produced while loading or driving a VST3 plugin in offline mode.
 #[derive(Debug)]
 pub enum HostError {
@@ -573,6 +618,17 @@ impl Vst3HostInstance {
     pub fn latency_samples(&self) -> u32 {
         // SAFETY: `self.processor` is an initialized, active `IAudioProcessor`.
         unsafe { self.processor.getLatencySamples() }
+    }
+
+    /// Resets plugin voice and DSP buffers (`setProcessing(0)` -> `setActive(0)` -> `setActive(1)` -> `setProcessing(1)`).
+    pub fn reset_audio(&self) {
+        // SAFETY: Valid active VST3 `IComponent` and `IAudioProcessor` pointers.
+        unsafe {
+            let _ = self.processor.setProcessing(0);
+            let _ = self.component.setActive(0);
+            let _ = self.component.setActive(1);
+            let _ = self.processor.setProcessing(1);
+        }
     }
 
     /// Reads the raw `IComponent::getState` bytes.

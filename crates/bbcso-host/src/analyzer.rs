@@ -111,13 +111,18 @@ pub fn analyze_attack(mono: &[f32], sample_rate: f64, is_short: bool) -> AttackM
     // Trace forward from max_slope_frame to find the primary attack peak / sustain shoulder
     let mut first_peak_frame = max_slope_frame;
     if is_short {
-        let min_peak = global_env_max * 0.80;
+        let min_peak = global_env_max * 0.72;
         let hold_frames = ((sample_rate * 6.0) / 1000.0) as usize;
-        for i in max_slope_frame..search_frames {
+        let max_transient_span = ((sample_rate * 75.0) / 1000.0) as usize;
+        let scan_end = (max_slope_frame + max_transient_span).min(search_frames);
+        for i in max_slope_frame..scan_end {
             if env[i] >= env[first_peak_frame] {
                 first_peak_frame = i;
             }
-            if env[first_peak_frame] >= min_peak && i > first_peak_frame + hold_frames {
+            if env[first_peak_frame] >= min_peak
+                && (i > first_peak_frame + hold_frames
+                    || env[i] < env[first_peak_frame] * 0.88)
+            {
                 break;
             }
         }
@@ -209,17 +214,33 @@ pub fn analyze_legato_transition(
     if note2_trigger_frame >= mono.len() {
         return LegatoMetrics::default();
     }
-    let win_frames = (((sample_rate * 24.0) / 1000.0).round() as usize).max(64);
+    // 56ms symmetric Hann window resolves intervals down to low brass/basses cleanly with zero group delay
+    let win_frames = (((sample_rate * 56.0) / 1000.0).round() as usize).max(128);
     let hop_frames = (((sample_rate * 2.0) / 1000.0).round() as usize).max(1);
-    let max_scan_frames = (((sample_rate * 420.0) / 1000.0) as usize)
+    let max_scan_frames = (((sample_rate * 440.0) / 1000.0) as usize)
         .min(mono.len().saturating_sub(note2_trigger_frame + win_frames));
 
-    let env = smooth_rms_envelope(
-        &mono[note2_trigger_frame..(note2_trigger_frame + max_scan_frames).min(mono.len())],
-        sample_rate,
-        10.0,
-    );
-    let dip_end = (((sample_rate * 260.0) / 1000.0) as usize).min(env.len());
+    let post_slice =
+        &mono[note2_trigger_frame..(note2_trigger_frame + max_scan_frames).min(mono.len())];
+    let peak_post = post_slice.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+    if peak_post < 1e-4 {
+        return LegatoMetrics::default();
+    }
+
+    // Measure Note 1 steady-state spectral leakage into `f2_hz` 120ms BEFORE Note 2 triggers
+    let pre_off = ((sample_rate * 0.120) as usize).min(note2_trigger_frame);
+    let pre_center = note2_trigger_frame - pre_off;
+    let pre_start = pre_center.saturating_sub(win_frames / 2);
+    let pre_end = (pre_start + win_frames).min(note2_trigger_frame);
+    let base_p1 = harmonic_power(&mono[pre_start..pre_end], sample_rate, f1_hz);
+    let base_p2 = harmonic_power(&mono[pre_start..pre_end], sample_rate, f2_hz);
+    if base_p1 < 1e-10 {
+        return LegatoMetrics::default();
+    }
+    let leak_ratio = (base_p2 / base_p1).min(0.85);
+
+    let env = smooth_rms_envelope(post_slice, sample_rate, 10.0);
+    let dip_end = (((sample_rate * 280.0) / 1000.0) as usize).min(env.len());
     let mut dip_min_idx = 0usize;
     for i in 0..dip_end {
         if env[i] < env[dip_min_idx] {
@@ -239,7 +260,8 @@ pub fn analyze_legato_transition(
         let start = center.saturating_sub(win_frames / 2);
         let end = (start + win_frames).min(mono.len());
         let p1 = harmonic_power(&mono[start..end], sample_rate, f1_hz);
-        let p2 = harmonic_power(&mono[start..end], sample_rate, f2_hz);
+        let raw_p2 = harmonic_power(&mono[start..end], sample_rate, f2_hz);
+        let p2 = (raw_p2 - p1 * leak_ratio * 1.15).max(0.0);
         let sum = p1 + p2;
         if sum > 1e-10 {
             let ratio = p2 / sum;
@@ -260,9 +282,6 @@ pub fn analyze_legato_transition(
     if !found_75 {
         pitch_75_ms = pitch_50_ms;
     }
-    // Musical legato beat point in BBCSO Core (Mix 1 hall mics):
-    // `pitch_50_ms` marks the exact frame where Note 2's direct wave overtakes Note 1's Lyndhurst Hall tail,
-    // whereas `pitch_75_ms` includes hall decay of Note 1.
     let recommended_delay_ms = if pitch_50_ms > 5.0 {
         pitch_50_ms
     } else {
