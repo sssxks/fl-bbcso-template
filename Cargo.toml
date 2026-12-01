@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/neg-delay-vst3",
+    "crates/bbcso-host",
 ]
 
 [workspace.package]

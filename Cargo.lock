@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "bbcso-host"
+version = "0.1.0"
+dependencies = [
+ "neg-delay-vst3",
+ "vst3",
+]
+
+[[package]]
 name = "com-scrape-types"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

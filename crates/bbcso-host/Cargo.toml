@@ -1,0 +1,12 @@
+[package]
+name = "bbcso-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+vst3.workspace = true
+neg-delay-vst3 = { path = "../neg-delay-vst3" }
