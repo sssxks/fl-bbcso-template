@@ -53,18 +53,18 @@ pub struct BrsoPresetSpec {
     pub slots: Vec<BrsoColorSlot>,
 }
 
-/// Encodes the raw `0xd5` binary plugin state for `BRSO Articulate` (`ver = 8`, 16 color slots,
+/// Encodes the raw `0xd5` binary plugin state for `BRSO Articulate` (`ver = 10`, 16 color slots,
 /// Omni channel preservation so Color `1..16` maps to MIDI Channel `1..16`, no stray keyswitches,
 /// and 7 named BBCSO MIDI CC lanes exposed to FL Studio's Piano Roll Event Editor).
 pub fn encode_brso_d5(spec: &BrsoPresetSpec) -> Vec<u8> {
-    let mut out = Vec::with_capacity(2200);
+    let mut out = Vec::with_capacity(2500);
 
-    // 1. Header: ver = 8 (`u32`), art_count = 16 (`u16`)
-    out.extend_from_slice(&8u32.to_le_bytes());
+    // 1. Header: ver = 10 (`u32`), art_count = 16 (`u16`)
+    out.extend_from_slice(&10u32.to_le_bytes());
     out.extend_from_slice(&16u16.to_le_bytes());
 
-    // 2. Keyswitch action matrix (`16 * 4 * i32 = 256` bytes): all `-1` (no extra KS notes injected!)
-    for _ in 0..(16 * 4) {
+    // 2. Keyswitch action matrix (`16 * 5 * i32 = 320` bytes in ver=10): all `-1` (no extra KS notes!)
+    for _ in 0..(16 * 5) {
         out.extend_from_slice(&(-1i32).to_le_bytes());
     }
 
@@ -86,6 +86,9 @@ pub fn encode_brso_d5(spec: &BrsoPresetSpec) -> Vec<u8> {
         out.extend_from_slice(&ascii);
     }
 
+    // 4b. Per-articulation channel override (`16 * i32 = 64` zero bytes in ver=10; `0` = follow Omni/Color)
+    out.extend_from_slice(&[0u8; 64]);
+
     // 5. MIDI CC Event Lane section (`cc_ver = 10`, `18` zero bytes, `cc_count = 60`)
     out.extend_from_slice(&10u32.to_le_bytes());
     out.extend_from_slice(&[0u8; 18]);
@@ -99,23 +102,23 @@ pub fn encode_brso_d5(spec: &BrsoPresetSpec) -> Vec<u8> {
         (21, 127, 0, "Vibrato (CC21)"),
         (17, 64, 0, "Release (CC17)"),
         (18, 0, 0, "Tightness (CC18)"),
-        (19, 25, 0, "Reverb (CC19)"),
+        (19, 0, 0, "Reverb (CC19)"),
         (64, 0, 1, "Hold Pedal (CC64)"),
     ];
 
-    // 5a. Initial CC values (`60 * i32`)
+    // 5a. Array 0: Initial CC values (`60 * i32`)
     for i in 0..60 {
         let init_v = active_ccs.get(i).map_or(127, |c| c.1);
         out.extend_from_slice(&init_v.to_le_bytes());
     }
 
-    // 5b. MIDI CC numbers (`60 * i32`, `255` = unused)
+    // 5b. Array 1: MIDI CC numbers (`60 * i32`, `255` = unused)
     for i in 0..60 {
         let cc_num = active_ccs.get(i).map_or(255, |c| c.0);
         out.extend_from_slice(&cc_num.to_le_bytes());
     }
 
-    // 5c. Switch flags (`60 * u32`), default values (`60 * i32`), enabled flags (`60 * u32` = 1)
+    // 5c. Array 2..5: Switch flags (`60 * u32`), default values (`60 * i32`), enabled (`60 * u32` = 1), extra (`60 * u32` = 0)
     for i in 0..60 {
         let sw = active_ccs.get(i).map_or(0, |c| c.2);
         out.extend_from_slice(&sw.to_le_bytes());
@@ -127,8 +130,11 @@ pub fn encode_brso_d5(spec: &BrsoPresetSpec) -> Vec<u8> {
     for _ in 0..60 {
         out.extend_from_slice(&1u32.to_le_bytes());
     }
+    for _ in 0..60 {
+        out.extend_from_slice(&0u32.to_le_bytes());
+    }
 
-    // 5d. 60 CC Event Lane Names (`u16_le len + ASCII`)
+    // 5d. 60 CC Event Lane Names (`u16_le len + ASCII`) + 4-byte reserved trailer (`0u32`)
     for i in 0..60 {
         if let Some((_, _, _, name)) = active_ccs.get(i) {
             let b = name.as_bytes();
@@ -138,19 +144,22 @@ pub fn encode_brso_d5(spec: &BrsoPresetSpec) -> Vec<u8> {
             out.extend_from_slice(&0u16.to_le_bytes());
         }
     }
+    out.extend_from_slice(&0u32.to_le_bytes());
 
-    // 6. Trailing 19 Key-Value plugin settings (`u16 count = 19`)
-    // `channel = 0` (Omni) + `preserve = 1` routes Piano Roll Color 1..16 -> MIDI Channel 1..16!
+    // 6. Trailing 17 Key-Value plugin settings (`u16 count = 17`, matching ver=10 binary loader)
+    // `channel = 256` (`0x100` = `---` Omni in BRSO) routes Piano Roll Color 1..16 -> MIDI Channel 1..16!
+    // `allchannelomni = 1` broadcasts Piano Roll CC Events across all 16 MIDI channels in Omni mode!
+    // `preserve = 0` ensures loading the preset automatically applies `port` and `channel = 256`!
     // `ghost = 1` displays custom color/articulation names directly on notes inside the Piano Roll!
-    let kvs: [(&str, i32); 19] = [
+    let kvs: [(&str, i32); 17] = [
         ("port", spec.midi_port),
-        ("channel", 0),
-        ("preserve", 1),
+        ("channel", 256),
+        ("preserve", 0),
+        ("allchannelomni", 1),
         ("page", 0),
         ("paramknob", 0),
         ("minimised", 0),
-        ("oldparams", 0),
-        ("optimiseautomation", 1),
+        ("optimiseautomation", 0),
         ("releasecc17", 0),
         ("changeanyrule", 0),
         ("singleeditor", 1),
@@ -159,8 +168,6 @@ pub fn encode_brso_d5(spec: &BrsoPresetSpec) -> Vec<u8> {
         ("cctimerfix", 0),
         ("ccuacc", 0),
         ("editing", 0),
-        ("articbanks", 0),
-        ("startart", 0),
         ("midixtend", 0),
     ];
     out.extend_from_slice(&(kvs.len() as u16).to_le_bytes());

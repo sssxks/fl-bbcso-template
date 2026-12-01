@@ -342,7 +342,7 @@ pub fn encode_patcher_d5(spec: &PatcherPresetSpec<'_>) -> Vec<u8> {
             is_generator: true,
             num_inputs: 0,
             num_outputs: 16,
-            midi_in_port: spec.external_midi_port,
+            midi_in_port: -1, // Routed cleanly via Patcher's `From FL Studio -> MIDI port X` cable
             midi_out_port: -1,
             component_state: Some(&br.bbcso_component_state),
         };
@@ -498,19 +498,20 @@ pub fn encode_patcher_d5(spec: &PatcherPresetSpec<'_>) -> Vec<u8> {
     }
 
     // Terminal Jack containers (`tag = 1400..1402`):
-    // (a) `From FL Studio` -> `Notes` (`sub_idx = -1`)
-    append_terminal_jack(&mut d5, notes_in_jack, 1, 7, -1, "Notes");
-    // (b) `From FL Studio` -> `MIDI port X` (`sub_idx = external_midi_port`)
+    // (a) `From FL Studio` -> `Notes` (`dir = 1, kind = 7, sub = -256 (-0x100), chan_mask = 255`)
+    append_terminal_jack(&mut d5, notes_in_jack, 1, 7, -256, 255, "Notes");
+    // (b) `From FL Studio` -> `MIDI port X` (`dir = 1, kind = 5, sub = external_midi_port << 8`)
     append_terminal_jack(
         &mut d5,
         midi_port_in_jack,
         1,
-        7,
-        spec.external_midi_port,
+        5,
+        spec.external_midi_port << 8,
+        0,
         &format!("MIDI port {}", spec.external_midi_port),
     );
-    // (c) `To FL Studio` -> `Audio output` (`dir = 0, kind = 6, sub_idx = 2`)
-    append_terminal_jack(&mut d5, master_audio_out_jack, 0, 6, 2, "Audio output");
+    // (c) `To FL Studio` -> `Audio output` (`dir = 0, kind = 6, sub = 2`)
+    append_terminal_jack(&mut d5, master_audio_out_jack, 0, 6, 2, 0, "Audio output");
 
     // Cable containers (`tag = 1300`)
     for c in cables {
@@ -661,6 +662,7 @@ fn append_terminal_jack(
     dir: u32,
     kind: u32,
     port_or_sub: i32,
+    chan_or_flags: u32,
     label: &str,
 ) {
     let mut inner = Vec::with_capacity(96);
@@ -669,6 +671,7 @@ fn append_terminal_jack(
     p[8..12].copy_from_slice(&dir.to_le_bytes());
     p[12..16].copy_from_slice(&kind.to_le_bytes());
     p[16..20].copy_from_slice(&port_or_sub.to_le_bytes());
+    p[20..24].copy_from_slice(&chan_or_flags.to_le_bytes());
     push_chunk(&mut inner, 1400, &p);
     push_utf16_chunk(&mut inner, 1402, label);
     push_chunk(&mut inner, 1401, &[]);

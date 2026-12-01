@@ -57,7 +57,7 @@ pub const BBCSO_STANDARD_CC_KNOBS: [MidiCcKnob; 6] = [
     MidiCcKnob {
         knob_index: 5,
         cc_number: 19,
-        initial_value: 25,
+        initial_value: 0,
         long_name: "Reverb (CC19)",
         short_name: "Rev",
     },
