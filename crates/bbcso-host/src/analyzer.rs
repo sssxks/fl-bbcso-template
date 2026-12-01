@@ -260,10 +260,11 @@ pub fn analyze_legato_transition(
     if !found_75 {
         pitch_75_ms = pitch_50_ms;
     }
-    // Musical legato beat point: right as the new note's pitch locks in (`pitch_75_ms`),
-    // which is where the listener perceives Note 2 having arrived on the beat!
-    let recommended_delay_ms = if pitch_75_ms > 5.0 {
-        pitch_75_ms
+    // Musical legato beat point in BBCSO Core (Mix 1 hall mics):
+    // `pitch_50_ms` marks the exact frame where Note 2's direct wave overtakes Note 1's Lyndhurst Hall tail,
+    // whereas `pitch_75_ms` includes hall decay of Note 1.
+    let recommended_delay_ms = if pitch_50_ms > 5.0 {
+        pitch_50_ms
     } else {
         dip_min_ms
     };
