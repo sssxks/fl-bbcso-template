@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use bbcso_host::catalog::{
-    MeasuredArticulation, MeasuredInstrument, Section, measure_full_core_catalog,
+    MeasuredArticulation, MeasuredInstrument, Section, measure_filtered_core_catalog,
 };
 use bbcso_host::state_xml::JuceVst3State;
 use fl_fst::brso::{BrsoColorSlot, BrsoIcon, BrsoPresetSpec, encode_brso_d5, encode_brso_fst};
@@ -140,6 +140,7 @@ fn register_neg_delay_plugin_db(user_fl: &Path, neg_cid: [u8; 16]) -> std::io::R
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let quick_verify = std::env::args().any(|a| a == "--quick-verify");
     let neg_cid = tuid_to_u8_16(NEG_DELAY_TUID);
     let user_fl = Path::new(USER_FL_DIR);
 
@@ -147,16 +148,96 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     register_neg_delay_plugin_db(user_fl, neg_cid)?;
     eprintln!("[1/5] Registered BBCSO NegDelay.fst in FL Studio Plugin Database.");
 
-    // 2. Measure ALL 32 BBCSO Core instruments & ~240 articulations objectively via headless VST3!
-    eprintln!("[2/5] Running objective VST3 acoustic & legato-transition measurements across BBCSO Core...");
-    let (bbc_cid, catalog) =
-        measure_full_core_catalog(Path::new(BBCSO_VST3_PATH), Path::new(PATCHES_V15_DIR))?;
+    // 2. Measure BBCSO Core instruments objectively via headless VST3!
+    let filter = if quick_verify {
+        eprintln!("[2/5] Quick-verify mode: measuring Strings Short Spiccato...");
+        Some("Short Spiccato")
+    } else {
+        eprintln!(
+            "[2/5] Running objective VST3 acoustic & legato-transition measurements across BBCSO Core..."
+        );
+        None
+    };
+    let (bbc_cid, catalog) = measure_filtered_core_catalog(
+        Path::new(BBCSO_VST3_PATH),
+        Path::new(PATCHES_V15_DIR),
+        filter,
+    )?;
     let total_artics: usize = catalog.iter().map(|i| i.articulations.len()).sum();
     eprintln!(
         "[2/5] Completed objective measurement of {} instruments ({} articulations).",
         catalog.len(),
         total_artics
     );
+
+    if quick_verify {
+        let empty_seed = fs::read(EMPTY_FLP_PATH)?;
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        if let Some(grp) = ENSEMBLE_GROUPS
+            .iter()
+            .find(|g| g.title == "Strings Group - Short Spiccato")
+        {
+            let mut branches = Vec::new();
+            let mut brso_slots = Vec::new();
+            let mut slot_pitches = Vec::new();
+            for (slot_i, mem) in grp.members.iter().enumerate() {
+                if let Some(inst) = catalog.iter().find(|i| i.spec.name == mem.instrument_name)
+                    && let Some(art) = inst.articulations.first()
+                {
+                    branches.push(build_branch_for_slot(
+                        slot_i,
+                        inst.spec.section,
+                        inst.spec.name,
+                        format!("{}: {}", slot_i + 1, inst.spec.name),
+                        inst.spec.short_name.to_string(),
+                        art,
+                    ));
+                    brso_slots.push(BrsoColorSlot {
+                        name: inst.spec.name.to_string(),
+                        icon: BrsoIcon::Instrument,
+                    });
+                    slot_pitches.push((slot_i as u8, art.measured_pitch as u16));
+                }
+            }
+            let patcher_title = format!("BBCSO - {}", grp.title);
+            let brso_title = format!("BRSO - {}", grp.title);
+            let p_spec = PatcherPresetSpec {
+                title: &patcher_title,
+                color_bgr: grp.section.fl_color_bgr(),
+                external_midi_port: grp.midi_port,
+                bbcso_dll_path: BBCSO_VST3_PATH,
+                bbcso_cid: bbc_cid,
+                neg_delay_dll_path: NEG_DELAY_VST3_PATH,
+                neg_delay_cid: neg_cid,
+                branches,
+            };
+            let b_spec = BrsoPresetSpec {
+                channel_title: brso_title,
+                color_bgr: grp.section.fl_color_bgr(),
+                midi_port: grp.midi_port,
+                slots: brso_slots,
+            };
+            let p_d5 = encode_patcher_d5(&p_spec);
+            let verify_flp_path = repo_root.join("target").join("verify_grid_alignment.flp");
+            write_verification_flp(
+                &empty_seed,
+                &verify_flp_path,
+                &b_spec,
+                &patcher_title,
+                &p_d5,
+                &slot_pitches,
+            )?;
+            eprintln!(
+                "[quick-verify] Wrote {}",
+                verify_flp_path.display()
+            );
+        }
+        return Ok(());
+    }
 
     // Output directories inside User FL Studio Presets
     let patcher_base = user_fl.join(r"Presets\Plugin presets\Generators\Patcher\BBCSO Orchestral");
@@ -529,16 +610,15 @@ fn write_verification_flp(
     let v1_pitch = slot_pitches.first().map_or(69, |x| x.1);
     let vc_pitch = slot_pitches.get(3).map_or(48, |x| x.1);
 
-    // At 120 BPM, 96 PPQ:
-    // Beat 1 = tick 0 (0.000s)
-    // Beat 2 = tick 96 (0.500s) -> Click Reference ONLY (verifies exact beat timestamp in rendered WAV!)
-    // Beat 3 = tick 192 (1.000s) -> BRSO Color 1 (Violins 1 Spiccato, MIDI Ch 1 -> Patcher!)
-    // Beat 4 = tick 288 (1.500s) -> BRSO Color 4 (Celli Spiccato, MIDI Ch 4 -> Patcher!)
-    // Bar 2 Beat 1 = tick 384 (2.000s) -> Direct Patcher Color 3 (Violas Spiccato via VFX Color Mapper!)
-    // Bar 2 Beat 3 = tick 576 (3.000s) -> Tail pad so Bar 2 renders completely
+    // At 120 BPM, 96 PPQ (1 bar = 384 ticks = 2.000s, giving 2s spacing so hall reverb tails decay cleanly!):
+    // t = 1.000s (tick 192)  -> Click Reference #1 (`Fruit Kick`)
+    // t = 3.000s (tick 576)  -> BRSO Color 1 (`Violins 1 Spiccato`, MIDI Ch 1 -> Port 65 -> Patcher!)
+    // t = 5.000s (tick 960)  -> BRSO Color 4 (`Celli Spiccato`, MIDI Ch 4 -> Port 65 -> Patcher!)
+    // t = 7.000s (tick 1344) -> Direct Patcher Piano Roll Color 3 (`Violas Spiccato` via VFX Color Mapper!)
+    // t = 9.000s (tick 1728) -> Click Reference #2 (`Fruit Kick`)
     let notes = vec![
         FlpNoteSpec {
-            position_ticks: 96, // t = 0.500s: Click Reference!
+            position_ticks: 192, // t = 1.000s: Click Reference #1
             length_ticks: 24,
             rack_channel: 0,
             key: 60,
@@ -546,7 +626,7 @@ fn write_verification_flp(
             velocity: 100,
         },
         FlpNoteSpec {
-            position_ticks: 192, // t = 1.000s: BRSO -> Port -> Patcher Color 1 (Violins 1)
+            position_ticks: 576, // t = 3.000s: BRSO -> Port -> Patcher Color 1 (Violins 1)
             length_ticks: 48,
             rack_channel: 1,
             key: v1_pitch,
@@ -554,7 +634,7 @@ fn write_verification_flp(
             velocity: 100,
         },
         FlpNoteSpec {
-            position_ticks: 288, // t = 1.500s: BRSO -> Port -> Patcher Color 4 (Celli)
+            position_ticks: 960, // t = 5.000s: BRSO -> Port -> Patcher Color 4 (Celli)
             length_ticks: 48,
             rack_channel: 1,
             key: vc_pitch,
@@ -562,7 +642,7 @@ fn write_verification_flp(
             velocity: 100,
         },
         FlpNoteSpec {
-            position_ticks: 384, // t = 2.000s: Direct Patcher Piano Roll Color 3 (Violas)
+            position_ticks: 1344, // t = 7.000s: Direct Patcher Piano Roll Color 3 (Violas)
             length_ticks: 48,
             rack_channel: 2,
             key: 60,
@@ -570,7 +650,7 @@ fn write_verification_flp(
             velocity: 100,
         },
         FlpNoteSpec {
-            position_ticks: 576, // t = 3.000s: Click Reference at end
+            position_ticks: 1728, // t = 9.000s: Click Reference #2
             length_ticks: 24,
             rack_channel: 0,
             key: 60,
@@ -622,7 +702,7 @@ fn render_latency_markdown(
     );
     let _ = writeln!(
         md,
-        "  - **连奏 (`Legato`) 技法**: 双音重叠触发（Note 1 持续 900 ms 后以 20 ms 重叠触发大二度 Note 2），使用 24 ms Hann 窗 4 次谐波加权双路 Goertzel 能量比，精确捕捉目标音高能量超越前音大厅混响尾音的交叉时刻 (`Legato Pitch 50%`)。"
+        "  - **连奏 (`Legato`) 技法**: 双音重叠触发（Note 1 持续 900 ms 后以 20 ms 重叠触发小三度连奏 Note 2），基于前音稳态泄漏校准与 56 ms 对称 Hann 窗 4 次谐波加权双路 Goertzel 能量比，精确捕捉目标音高能量超越前音大厅尾音的交叉时刻 (`Legato Pitch 50%`)。"
     );
     let _ = writeln!(md);
 
@@ -652,8 +732,10 @@ fn render_latency_markdown(
                     format!("Ext C{}", idx - 15)
                 };
                 let leg_str = match a.legato {
-                    Some(l) => format!("{:.1}", l.pitch_50_ms),
-                    None => "—".to_string(),
+                    Some(l) if l.recommended_delay_ms > 0.0 => {
+                        format!("{:.1}", l.recommended_delay_ms)
+                    }
+                    _ => "—".to_string(),
                 };
                 let _ = writeln!(
                     md,
