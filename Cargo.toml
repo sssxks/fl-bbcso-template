@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/neg-delay-vst3",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+rc_buffer = "deny"
+rc_mutex = "deny"
+
+[workspace.dependencies]
+vst3 = "0.3"

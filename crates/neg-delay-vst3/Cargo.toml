@@ -1,0 +1,14 @@
+[package]
+name = "neg-delay-vst3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+vst3.workspace = true
